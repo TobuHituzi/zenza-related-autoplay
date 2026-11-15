@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.2.0
+// @version      1.2.1
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。右上のボタンでON/OFF、左下に診断パネル付き。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -176,20 +176,66 @@
         return match ? match[1] : null;
     }
 
-    function pickNextRelated() {
+    /*
+     * 関連動画コンテナは複数見つかることがある
+     * （空のテンプレートだけ先に見つかる場合など）ため、
+     * 全部を調べ、候補が取れた最初のものを使う。
+     * ついでにiframeの個数も数えて診断に使う。
+     */
+
+    function countIframesIn(root) {
+
+        let count = 0;
+
+        for (const el of walkAll(root)) {
+
+            if (el.tagName === 'IFRAME') count++;
+        }
+
+        return count;
+    }
+
+    function scanRelated() {
 
         const containers =
             findAllDeep('.relatedVideoContainer');
+
+        let iframeCount = 0;
+
+        for (const container of containers) {
+
+            iframeCount += countIframesIn(container);
+
+            const candidates =
+                collectOpenLinks(container);
+
+            if (candidates.length) {
+                return { containers, iframeCount, candidates };
+            }
+        }
+
+        return { containers, iframeCount, candidates: [] };
+    }
+
+    function pickNextRelated() {
+
+        const { containers, iframeCount, candidates } =
+            scanRelated();
 
         if (!containers.length) {
             return { next: null, reason: '関連リストが見つかりません' };
         }
 
-        const candidates =
-            collectOpenLinks(containers[0]);
-
         if (!candidates.length) {
-            return { next: null, reason: '関連リストが空です' };
+            return {
+                next: null,
+                reason:
+                    '関連リストが空です（コンテナ' +
+                    containers.length +
+                    '個・iframe' +
+                    iframeCount +
+                    '個）'
+            };
         }
 
         const currentId = currentWatchId();
@@ -243,16 +289,22 @@
 
         if (!containers.length) return false;
 
-        const items =
-            collectOpenLinks(containers[0]);
-
         const currentId = currentWatchId();
 
-        if (!currentId) {
-            return items.length >= 2;
+        for (const container of containers) {
+
+            const items = collectOpenLinks(container);
+
+            if (!currentId) {
+
+                if (items.length >= 2) return true;
+
+            } else if (items.some((c) => c.id !== currentId)) {
+                return true;
+            }
         }
 
-        return items.some((c) => c.id !== currentId);
+        return false;
     }
 
     /*
@@ -501,7 +553,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断';
+        title.textContent = '関連オート診断 v1.2.1';
 
         const close =
             document.createElement('button');
@@ -555,18 +607,12 @@
 
         if (!panel || !panelBody) return;
 
-        const containers =
-            findAllDeep('.relatedVideoContainer');
+        const { containers, iframeCount, candidates } =
+            scanRelated();
 
-        let candidateCount = 0;
         let nextId = '-';
 
-        if (containers.length) {
-
-            const candidates =
-                collectOpenLinks(containers[0]);
-
-            candidateCount = candidates.length;
+        if (candidates.length) {
 
             const currentId = currentWatchId();
 
@@ -581,8 +627,10 @@
         panelBody.textContent =
             '状態：' + (enabled ? 'ON' : 'OFF') +
             ' / video監視：' + hookedVideos.size + '件' +
-            ' / 関連候補：' + candidateCount + '件' +
+            ' / 関連候補：' + candidates.length + '件' +
             ' / 次：' + nextId + '\n' +
+            'コンテナ：' + containers.length + '個' +
+            ' / iframe：' + iframeCount + '個\n' +
             '最終イベント：' + lastEvent;
 
         panelBody.style.whiteSpace = 'pre-line';
