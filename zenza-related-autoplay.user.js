@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.1.0
+// @version      1.2.0
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。右上のボタンでON/OFF、左下に診断パネル付き。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -61,23 +61,57 @@
 
     /*
      * =====================================================
-     * Shadow DOMも含めて要素を探す
+     * Shadow DOMとiframeの中も含めて要素を探す
      * =====================================================
      *
      * ZenzaWatchの画面はShadow DOM（open）の中にあるため、
      * 通常のquerySelectorでは届かない。
+     *
+     * さらに、関連動画などのリストはZenzaWatchが
+     * iframe（srcdoc、同一起源）の中に描いているため、
+     * iframeの中身までたどらないとリンクが見つからない。
+     * （v1.1.0まではiframeを見ていなかったので、
+     *   実機で関連候補が0件のままだった）
      */
 
-    function* walkAll(root) {
+    function* walkAll(root, seenDocs) {
 
         if (!root || !root.querySelectorAll) return;
+
+        if (!seenDocs) {
+
+            seenDocs = new Set();
+
+            const ownerDoc =
+                root.nodeType === 9
+                    ? root
+                    : root.ownerDocument;
+
+            if (ownerDoc) seenDocs.add(ownerDoc);
+        }
 
         for (const el of root.querySelectorAll('*')) {
 
             yield el;
 
             if (el.shadowRoot) {
-                yield* walkAll(el.shadowRoot);
+                yield* walkAll(el.shadowRoot, seenDocs);
+            }
+
+            if (el.tagName === 'IFRAME') {
+
+                let doc = null;
+
+                try {
+                    doc = el.contentDocument;
+                } catch (e) {
+                    doc = null;
+                }
+
+                if (doc && !seenDocs.has(doc)) {
+                    seenDocs.add(doc);
+                    yield* walkAll(doc, seenDocs);
+                }
             }
         }
     }
