@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.2.1
+// @version      1.3.0
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。右上のボタンでON/OFF、左下に診断パネル付き。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -27,9 +27,17 @@
      *   （プレイリストが空なら任せない）
      * ・右上のボタンでON/OFFを切り替え（設定は保存される）
      * ・左下の診断パネルで動作状況が分かる
+     * ・関連リストが画面（DOM）から取れないときは、
+     *   ZenzaWatch自身が使っている関連動画API（Recommend API）
+     *   から次の動画を取得して開く
      */
 
     const STORAGE_KEY = 'zenza-related-autoplay';
+
+    // 関連動画API（ZenzaWatchのfetchRecommendと同じもの）
+    const API_BASE = 'https://nvapi.nicovideo.jp';
+
+    const WATCH_BASE = 'https://www.nicovideo.jp';
 
     // 次の動画を開くまでの待ち時間（ミリ秒）
     // ZenzaWatch側の終了処理（提供画面など）が落ち着くのを待つ
@@ -275,6 +283,154 @@
 
     /*
      * =====================================================
+     * 関連動画API（DOMで候補が取れないときの予備）
+     * =====================================================
+     *
+     * ZenzaWatchの関連動画タブは、公式のRecommend APIの
+     * 結果を表示している。画面から候補が拾えない環境でも、
+     * 同じAPIを直接読めば「次に再生する動画」は分かる。
+     * 取得結果は動画ID単位でキャッシュする。
+     */
+
+    let apiCache = { videoId: null, ids: null, promise: null };
+
+    async function fetchApiRelated(videoId) {
+
+        const recipe = { id: 'video_playlist_common', videoId };
+
+        const encoded =
+            btoa(unescape(encodeURIComponent(JSON.stringify(recipe))));
+
+        const url =
+            API_BASE +
+            '/v1/recommend?recipe=' +
+            encodeURIComponent(encoded) +
+            '&site=nicovideo&_frontendId=6&_frontendVersion=0';
+
+        const res = await fetch(url, { credentials: 'include' });
+
+        const body = await res.json();
+
+        if (!body || !body.meta || body.meta.status !== 200) {
+            throw new Error('recommend api failed');
+        }
+
+        const items = (body.data && body.data.items) || [];
+
+        const ids = [];
+
+        for (const item of items) {
+
+            if (item.contentType && item.contentType !== 'video') {
+                continue;
+            }
+
+            if (item.id) ids.push(item.id);
+        }
+
+        return ids;
+    }
+
+    function apiRelatedIds(videoId) {
+
+        if (apiCache.videoId === videoId && apiCache.ids) {
+            return Promise.resolve(apiCache.ids);
+        }
+
+        if (apiCache.videoId === videoId && apiCache.promise) {
+            return apiCache.promise;
+        }
+
+        const promise = fetchApiRelated(videoId)
+            .then((ids) => {
+
+                if (apiCache.videoId === videoId) {
+                    apiCache.ids = ids;
+                    apiCache.promise = null;
+                }
+
+                return ids;
+            })
+            .catch((e) => {
+
+                if (apiCache.videoId === videoId) {
+                    apiCache.promise = null;
+                }
+
+                throw e;
+            });
+
+        apiCache = { videoId, ids: null, promise };
+
+        return promise;
+    }
+
+    /*
+     * 次の関連動画を開く。
+     * まず画面（DOM）の候補をクリックし（ZenzaWatch内で遷移）、
+     * 取れなければAPIの候補へページ遷移する。
+     */
+
+    async function openNextRelated(manual) {
+
+        const prefix = manual ? '手動で ' : '';
+
+        const beforeId = currentWatchId();
+
+        const dom = pickNextRelated();
+
+        if (dom.next) {
+
+            logEvent(prefix + dom.next.id + ' を開きます');
+
+            dom.next.link.click();
+
+            // 本当に移れたかを少し待って確認する
+            setTimeout(() => {
+
+                if (currentWatchId() === beforeId) {
+                    logEvent(
+                        dom.next.id +
+                        ' をクリックしましたが動画が切り替わりませんでした'
+                    );
+                }
+            }, 4000);
+
+            return true;
+        }
+
+        if (beforeId) {
+
+            const ids =
+                await apiRelatedIds(beforeId).catch(() => null);
+
+            if (ids) {
+
+                const nextId =
+                    ids.find((id) => id !== beforeId) || null;
+
+                if (nextId) {
+
+                    logEvent(prefix + 'API経由で ' + nextId + ' を開きます');
+
+                    location.href =
+                        WATCH_BASE + '/watch/' + nextId;
+
+                    return true;
+                }
+            }
+        }
+
+        logEvent(
+            (manual ? '手動：' : '') +
+            '次の関連動画がありません（' + dom.reason + '）'
+        );
+
+        return false;
+    }
+
+    /*
+     * =====================================================
      * ZenzaWatchの連続再生に任せるかどうか
      * =====================================================
      *
@@ -332,8 +488,9 @@
         logEvent('終了を検知。次の関連動画を探しています');
 
         const beforeId = currentWatchId();
+        const beforeSrc = video.currentSrc || '';
 
-        setTimeout(() => {
+        setTimeout(async () => {
 
             try {
 
@@ -349,28 +506,13 @@
                     return;
                 }
 
-                const { next, reason } = pickNextRelated();
-
-                if (next) {
-
-                    logEvent(next.id + ' を開きます');
-
-                    next.link.click();
-
-                    // 本当に移れたかを少し待って確認する
-                    setTimeout(() => {
-
-                        if (currentWatchId() === beforeId) {
-                            logEvent(
-                                next.id +
-                                ' をクリックしましたが動画が切り替わりませんでした'
-                            );
-                        }
-                    }, 4000);
-
-                } else {
-                    logEvent('次の関連動画がありません（' + reason + '）');
+                // ZenzaWatch側が次の動画を読み込んでいたら何もしない
+                if ((video.currentSrc || '') !== beforeSrc) {
+                    logEvent('次の動画が読み込まれていたので中止');
+                    return;
                 }
+
+                await openNextRelated(false);
 
             } finally {
 
@@ -553,7 +695,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.2.1';
+        title.textContent = '関連オート診断 v1.3.0';
 
         const close =
             document.createElement('button');
@@ -582,14 +724,9 @@
 
         manual.addEventListener('click', () => {
 
-            const { next, reason } = pickNextRelated();
-
-            if (next) {
-                logEvent('手動で ' + next.id + ' を開きます');
-                next.link.click();
-            } else {
-                logEvent('手動：次の関連動画がありません（' + reason + '）');
-            }
+            openNextRelated(true)
+                .catch(() => {})
+                .finally(() => renderPanel());
 
             renderPanel();
         });
@@ -610,11 +747,11 @@
         const { containers, iframeCount, candidates } =
             scanRelated();
 
+        const currentId = currentWatchId();
+
         let nextId = '-';
 
         if (candidates.length) {
-
-            const currentId = currentWatchId();
 
             const next =
                 candidates.find(
@@ -624,13 +761,40 @@
             if (next) nextId = next.id;
         }
 
+        // DOMで次が決まらないときはAPIの候補も表示する
+        let apiCount = '-';
+
+        if (currentId) {
+
+            if (apiCache.videoId === currentId && apiCache.ids) {
+
+                apiCount = apiCache.ids.length + '件';
+
+                if (nextId === '-') {
+
+                    const apiNext =
+                        apiCache.ids.find(
+                            (id) => id !== currentId
+                        );
+
+                    if (apiNext) nextId = apiNext;
+                }
+
+            } else {
+
+                // 裏で取得しておく（結果は次の描画で出る）
+                apiRelatedIds(currentId).catch(() => {});
+            }
+        }
+
         panelBody.textContent =
             '状態：' + (enabled ? 'ON' : 'OFF') +
             ' / video監視：' + hookedVideos.size + '件' +
             ' / 関連候補：' + candidates.length + '件' +
             ' / 次：' + nextId + '\n' +
             'コンテナ：' + containers.length + '個' +
-            ' / iframe：' + iframeCount + '個\n' +
+            ' / iframe：' + iframeCount + '個' +
+            ' / API候補：' + apiCount + '\n' +
             '最終イベント：' + lastEvent;
 
         panelBody.style.whiteSpace = 'pre-line';
