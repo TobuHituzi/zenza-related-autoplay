@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.7.0
+// @version      1.8.0
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。ON/OFFはZenzaWatchの右クリックメニューから。診断パネル付き（既定では非表示）。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -662,6 +662,9 @@
 
     let kickLastTry = 0;
 
+    // 再生が始まったのを確認した動画（再開しない対象）
+    let kickDone = new Set();
+
     // ページ遷移をまたいで予約を引き継ぐ
     try {
 
@@ -683,6 +686,8 @@
 
         kickLastTry = 0;
 
+        kickDone = new Set();
+
         try {
             sessionStorage.setItem(
                 KICK_KEY,
@@ -700,6 +705,15 @@
         } catch (e) {}
     }
 
+    function isInShadowRoot(el) {
+
+        try {
+            return el.getRootNode() instanceof ShadowRoot;
+        } catch (e) {
+            return false;
+        }
+    }
+
     function tryAutoplayKick() {
 
         if (!kickDeadline) return;
@@ -709,23 +723,33 @@
             return;
         }
 
+        /*
+         * 再生が始まった動画を記録しておく。
+         * あとで手動で止められても、勝手に再開しないため。
+         * （別の動画が再生中でも、キック自体は止めない。
+         * 実際のページでは標準プレイヤーが裏で再生して
+         * いることがあり、それに邪魔されると本命の
+         * ZenzaWatch側がいつまでも始まらないため）
+         */
         for (const video of hookedVideos) {
 
-            // すでに再生が始まっている
             if (
                 video.currentSrc &&
                 !video.paused &&
                 !video.ended
             ) {
-                disarmAutoplayKick();
-                return;
+                kickDone.add(video);
             }
         }
 
         // 試行は少し間隔を空ける
         if (Date.now() - kickLastTry < 1500) return;
 
+        const candidates = [];
+
         for (const video of hookedVideos) {
+
+            if (kickDone.has(video)) continue;
 
             if (
                 video.paused &&
@@ -733,17 +757,30 @@
                 video.currentSrc &&
                 video.currentTime < 3
             ) {
-                kickLastTry = Date.now();
-
-                logEvent('遷移先の動画の再生を開始します');
-
-                const p = video.play();
-
-                if (p && p.catch) p.catch(() => {});
-
-                break;
+                candidates.push(video);
             }
         }
+
+        if (!candidates.length) return;
+
+        /*
+         * ZenzaWatchの動画はShadow DOMの中にある。
+         * 標準プレイヤーなど別の動画と取り違えないよう、
+         * Shadow DOM内のものを優先する。
+         */
+        const shadowed =
+            candidates.filter((v) => isInShadowRoot(v));
+
+        const target =
+            (shadowed.length ? shadowed : candidates)[0];
+
+        kickLastTry = Date.now();
+
+        logEvent('遷移先の動画の再生を開始します');
+
+        const p = target.play();
+
+        if (p && p.catch) p.catch(() => {});
     }
 
     /*
@@ -907,6 +944,9 @@
                 logEvent(
                     'ZenzaWatch側で次の動画へ進んだので任せます'
                 );
+
+                // 進んだ先が止まったままなら再生を始める
+                armAutoplayKick();
 
                 busy = false;
 
@@ -1216,7 +1256,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.7.0';
+        title.textContent = '関連オート診断 v1.8.0';
 
         const close =
             document.createElement('button');
