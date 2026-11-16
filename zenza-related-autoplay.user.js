@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.9.3
+// @version      1.9.4
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。ON/OFFはZenzaWatchの右クリックメニューから。診断パネル付き（既定では非表示）。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -829,15 +829,56 @@
         }
 
         try {
-            return !!(
+
+            if (
                 video.closest &&
                 video.closest(
                     '#ZenzaWatchVideoPlayerContainer'
                 )
-            );
-        } catch (e) {
-            return false;
-        }
+            ) {
+                return true;
+            }
+
+        } catch (e) {}
+
+        // ZenzaWatchの動画要素自身のShadow DOMの中にある動画も
+        // ZenzaWatch側として扱う（ブラウザが動画要素の内側に
+        // 持つ実体で、本体と同期して再生される。実機の診断で
+        // これを標準プレイヤーと誤認して止めていたのが判明）
+        try {
+
+            let root = video.getRootNode();
+
+            while (root instanceof ShadowRoot) {
+
+                const host = root.host;
+
+                if (!host) break;
+
+                if (
+                    host.classList &&
+                    host.classList.contains(
+                        'zenzaWatchVideoElement'
+                    )
+                ) {
+                    return true;
+                }
+
+                if (
+                    host.closest &&
+                    host.closest(
+                        '#ZenzaWatchVideoPlayerContainer'
+                    )
+                ) {
+                    return true;
+                }
+
+                root = host.getRootNode();
+            }
+
+        } catch (e) {}
+
+        return false;
     }
 
     // 標準プレイヤー側の動画かどうか
@@ -1464,7 +1505,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.9.3';
+        title.textContent = '関連オート診断 v1.9.4';
 
         const close =
             document.createElement('button');
