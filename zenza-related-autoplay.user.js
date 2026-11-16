@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.4.0
+// @version      1.4.1
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。右上のボタンでON/OFF、左下に診断パネル付き。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -196,13 +196,102 @@
         if (fromUrl) return fromUrl;
 
         /*
-         * /my のようにURLが変わらないままZenzaWatchが
-         * 開くページでは、関連リストの先頭
-         * （＝今の動画自身）のリンクから判別する
+         * /my のようにURLが変わらないままZenzaWatchが開く
+         * ページでは、ZenzaWatchが動画を開くときに3秒だけ
+         * /watch/○○ に差し替えるURLを記録しておき、
+         * そこから判別する
          */
+        if (
+            lastSeenWatch &&
+            Date.now() - lastSeenWatch.at < 15 * 60 * 1000
+        ) {
+            return lastSeenWatch.id;
+        }
+
+        // 最後の保険：関連リストの先頭（＝今の動画自身）
         const { listIds } = scanRelated();
 
         return listIds.length ? listIds[0] : null;
+    }
+
+    /*
+     * =====================================================
+     * URLの履歴から動画IDを記録する
+     * =====================================================
+     *
+     * ZenzaWatchは動画を開くとき、アドレスバーのURLを
+     * いったん /watch/○○ に差し替えて数秒後に元へ戻す。
+     * その一瞬を捉えて「最後に開いた動画」を覚えておく。
+     */
+
+    const LAST_ID_KEY = 'zenza-related-autoplay:lastWatch';
+
+    let lastSeenWatch = null;
+
+    function noteWatchUrl(url) {
+
+        try {
+
+            const id =
+                extractWatchId(new URL(url, location.href).pathname);
+
+            if (id) {
+
+                lastSeenWatch = { id, at: Date.now() };
+
+                try {
+                    sessionStorage.setItem(
+                        LAST_ID_KEY,
+                        JSON.stringify(lastSeenWatch)
+                    );
+                } catch (e) {}
+            }
+
+        } catch (e) {}
+    }
+
+    function initWatchUrlRecorder() {
+
+        try {
+
+            const saved =
+                JSON.parse(
+                    sessionStorage.getItem(LAST_ID_KEY) || 'null'
+                );
+
+            if (saved && saved.id) lastSeenWatch = saved;
+
+        } catch (e) {}
+
+        noteWatchUrl(location.href);
+
+        // historyの差し替えをその場で捉える
+        for (const name of ['pushState', 'replaceState']) {
+
+            const orig = History.prototype[name];
+
+            if (typeof orig !== 'function' || orig.__zenzaAutoplay) {
+                continue;
+            }
+
+            const wrapped = function (state, title, url) {
+
+                const result = orig.apply(this, arguments);
+
+                if (url) noteWatchUrl(url);
+
+                return result;
+            };
+
+            wrapped.__zenzaAutoplay = true;
+
+            try {
+                History.prototype[name] = wrapped;
+            } catch (e) {}
+        }
+
+        // 保険としてURLを定期的に確認する
+        setInterval(() => noteWatchUrl(location.href), 1000);
     }
 
     /*
@@ -752,7 +841,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.4.0';
+        title.textContent = '関連オート診断 v1.4.1';
 
         const close =
             document.createElement('button');
@@ -852,12 +941,15 @@
             'コンテナ：' + containers.length + '個' +
             ' / iframe：' + iframeCount + '個' +
             ' / API候補：' + apiCount + '\n' +
+            '履歴ID：' + (lastSeenWatch ? lastSeenWatch.id : '-') + '\n' +
             '最終イベント：' + lastEvent;
 
         panelBody.style.whiteSpace = 'pre-line';
     }
 
     setInterval(renderPanel, 2000);
+
+    initWatchUrlRecorder();
 
     if (document.body) {
         createButton();
