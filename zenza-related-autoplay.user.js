@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.4.1
-// @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。右上のボタンでON/OFF、左下に診断パネル付き。
+// @version      1.6.0
+// @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。ON/OFFはZenzaWatchの右クリックメニューから。診断パネル付き（既定では非表示）。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
 // @run-at       document-end
@@ -22,11 +22,16 @@
      *
      * ・動画の再生が終わったら、関連動画リストの先頭
      *   （今の動画以外で一番上）を開く
-     * ・ZenzaWatch自体の「連続再生」がONで、かつプレイリストに
-     *   次の動画があるときはそちらに任せる
-     *   （プレイリストが空なら任せない）
-     * ・右上のボタンでON/OFFを切り替え（設定は保存される）
+     * ・関連リストは順番どおりに再生していき、再生済みの
+     *   動画は二度と選ばない（行ったり来たりのループ防止）。
+     *   リストが尽きたら今の動画の関連リストから補充する
+     * ・ZenzaWatch自体の「連続再生」がONのときは、ZenzaWatchが
+     *   次の動画へ進むかしばらく様子を見て、進まなかった場合に
+     *   関連動画へ進む
+     * ・ON/OFFはZenzaWatchの右クリックメニューから切り替える
+     *   （設定は保存される）
      * ・左下の診断パネルで動作状況が分かる
+     *   （既定では非表示。右クリックメニューから表示できる）
      * ・関連リストが画面（DOM）から取れないときは、
      *   ZenzaWatch自身が使っている関連動画API（Recommend API）
      *   から次の動画を取得して開く
@@ -517,26 +522,202 @@
      * 取れなければAPIの候補へページ遷移する。
      */
 
+    /*
+     * =====================================================
+     * 関連動画の連続再生チェーン
+     * =====================================================
+     *
+     * 「今の動画の関連リストの先頭」へ進むだけだと、
+     * 次の動画の関連リストの先頭が元の動画で、
+     * 行ったり来たりのループになることがある。
+     *
+     * そこで、最初に表示された関連リストを順番どおりに
+     * 再生していくキューを持ち、再生済みの動画は
+     * 二度と選ばない。キューが尽きたら、今の動画の
+     * 関連リストから未再生のものを補充する。
+     */
+
+    const CHAIN_KEY = 'zenza-related-autoplay:chain';
+
+    let chain = loadChain();
+
+    let chainCurrentId = null;
+
+    function loadChain() {
+
+        try {
+
+            const c =
+                JSON.parse(
+                    sessionStorage.getItem(CHAIN_KEY) || 'null'
+                );
+
+            if (
+                c &&
+                Array.isArray(c.played) &&
+                Array.isArray(c.queue)
+            ) {
+                return c;
+            }
+
+        } catch (e) {}
+
+        return { played: [], queue: [] };
+    }
+
+    function saveChain() {
+
+        try {
+            sessionStorage.setItem(
+                CHAIN_KEY,
+                JSON.stringify(chain)
+            );
+        } catch (e) {}
+    }
+
+    /*
+     * 今の動画がチェーンの流れと合っているか確認する。
+     * 手動で全然別の動画へ移っていたら、チェーンを作り直す。
+     */
+    function syncChain(currentId) {
+
+        if (!currentId || chainCurrentId === currentId) return;
+
+        chainCurrentId = currentId;
+
+        if (chain.queue.includes(currentId)) {
+
+            // キューの動画が（手動でも）再生された
+            chain.queue =
+                chain.queue.filter((id) => id !== currentId);
+
+            if (!chain.played.includes(currentId)) {
+                chain.played.push(currentId);
+            }
+
+            saveChain();
+
+        } else if (!chain.played.includes(currentId)) {
+
+            // 流れと関係ない動画なので作り直す
+            chain = { played: [currentId], queue: [] };
+
+            saveChain();
+        }
+    }
+
+    /*
+     * 次に再生する動画を決める。
+     * キューが空なら今の動画の関連リストから補充する
+     * （再生済みと今の動画は除く）。
+     */
+    async function resolveNextTarget(currentId) {
+
+        syncChain(currentId);
+
+        if (!chain.played.includes(currentId)) {
+            chain.played.push(currentId);
+            saveChain();
+        }
+
+        if (!chain.queue.length) {
+
+            const ids =
+                await apiRelatedIds(currentId).catch(() => null);
+
+            if (ids) {
+
+                chain.queue = ids.filter(
+                    (id) =>
+                        id !== currentId &&
+                        !chain.played.includes(id)
+                );
+
+                saveChain();
+            }
+        }
+
+        return chain.queue.length ? chain.queue[0] : null;
+    }
+
+    /*
+     * 次の関連動画を開く。
+     * まずチェーンで「次」を決め、画面（DOM）にその動画の
+     * リンクがあればクリックし（ZenzaWatch内で遷移）、
+     * なければページ遷移する。
+     */
+
     async function openNextRelated(manual) {
 
         const prefix = manual ? '手動で ' : '';
 
         const beforeId = currentWatchId();
 
-        const dom = pickNextRelated();
+        if (!beforeId) {
 
-        if (dom.next) {
+            logEvent(
+                (manual ? '手動：' : '') +
+                '今の動画が判別できません'
+            );
 
-            logEvent(prefix + dom.next.id + ' を開きます');
+            return false;
+        }
 
-            dom.next.link.click();
+        let nextId = await resolveNextTarget(beforeId);
+
+        if (!nextId) {
+
+            // 保険：画面の候補から未再生のものを探す
+            const { candidates } = scanRelated();
+
+            const hit = candidates.find(
+                (c) =>
+                    c.id !== beforeId &&
+                    !chain.played.includes(c.id)
+            );
+
+            if (hit) nextId = hit.id;
+        }
+
+        if (!nextId) {
+
+            logEvent(
+                (manual ? '手動：' : '') +
+                '次の関連動画がありません' +
+                '（関連リストが空か、全部再生済みです）'
+            );
+
+            return false;
+        }
+
+        // チェーンを進める
+        chain.queue =
+            chain.queue.filter((id) => id !== nextId);
+
+        if (!chain.played.includes(nextId)) {
+            chain.played.push(nextId);
+        }
+
+        saveChain();
+
+        // 画面にその動画のリンクがあればクリックする
+        const { candidates } = scanRelated();
+
+        const target =
+            candidates.find((c) => c.id === nextId);
+
+        if (target) {
+
+            logEvent(prefix + nextId + ' を開きます');
+
+            target.link.click();
 
             // 本当に移れたかを少し待って確認する
             setTimeout(() => {
 
                 if (currentWatchId() === beforeId) {
                     logEvent(
-                        dom.next.id +
+                        nextId +
                         ' をクリックしましたが動画が切り替わりませんでした'
                     );
                 }
@@ -545,68 +726,28 @@
             return true;
         }
 
-        if (beforeId) {
+        logEvent(prefix + 'API経由で ' + nextId + ' を開きます');
 
-            const ids =
-                await apiRelatedIds(beforeId).catch(() => null);
+        location.href = WATCH_BASE + '/watch/' + nextId;
 
-            if (ids) {
-
-                const nextId =
-                    ids.find((id) => id !== beforeId) || null;
-
-                if (nextId) {
-
-                    logEvent(prefix + 'API経由で ' + nextId + ' を開きます');
-
-                    location.href =
-                        WATCH_BASE + '/watch/' + nextId;
-
-                    return true;
-                }
-            }
-        }
-
-        logEvent(
-            (manual ? '手動：' : '') +
-            '次の関連動画がありません（' + dom.reason + '）'
-        );
-
-        return false;
+        return true;
     }
 
     /*
      * =====================================================
-     * ZenzaWatchの連続再生に任せるかどうか
+     * ZenzaWatchの連続再生がONかどうか
      * =====================================================
      *
-     * 連続再生がONでも、プレイリストに次の動画がなければ
-     * 実際には何も再生されないので、その場合は任せない。
+     * ONのときは、終了後にZenzaWatchが次の動画へ進むか
+     * しばらく様子を見る。進まなかった場合だけ、
+     * 関連動画オートプレイの出番になる。
      */
 
-    function playlistHasNext() {
+    function playlistEnabled() {
 
-        const containers =
-            findAllDeep('.playlist-container.enable');
-
-        if (!containers.length) return false;
-
-        const currentId = currentWatchId();
-
-        for (const container of containers) {
-
-            const items = collectOpenLinks(container);
-
-            if (!currentId) {
-
-                if (items.length >= 2) return true;
-
-            } else if (items.some((c) => c.id !== currentId)) {
-                return true;
-            }
-        }
-
-        return false;
+        return (
+            findAllDeep('.playlist-container.enable').length > 0
+        );
     }
 
     /*
@@ -624,39 +765,49 @@
 
         if (busy) return;
 
-        if (playlistHasNext()) {
-            logEvent('終了を検知。連続再生に任せます');
-            return;
-        }
-
         busy = true;
 
-        logEvent('終了を検知。次の関連動画を探しています');
+        logEvent('終了を検知。次の動画を探しています');
 
         const beforeId = currentWatchId();
         const beforeSrc = video.currentSrc || '';
 
-        setTimeout(async () => {
+        // ZenzaWatch側が次の動画へ進んだかどうか
+        const advancedByZenza = () =>
+            currentWatchId() !== beforeId ||
+            !video.ended ||
+            (video.currentSrc || '') !== beforeSrc;
+
+        /*
+         * 連続再生がONのときは様子見を長めにして、
+         * ZenzaWatchの切り替わりを邪魔しない。
+         * 様子見の間に進まなければ、関連動画へ進む。
+         */
+        const watchMs =
+            playlistEnabled() ? 8000 : NEXT_DELAY_MS;
+
+        const startedAt = Date.now();
+
+        const timer = setInterval(async () => {
+
+            if (advancedByZenza()) {
+
+                clearInterval(timer);
+
+                logEvent(
+                    'ZenzaWatch側で次の動画へ進んだので任せます'
+                );
+
+                busy = false;
+
+                return;
+            }
+
+            if (Date.now() - startedAt < watchMs) return;
+
+            clearInterval(timer);
 
             try {
-
-                // すでに別の動画へ移っていたら何もしない
-                if (currentWatchId() !== beforeId) {
-                    logEvent('すでに別の動画へ移っていたので中止');
-                    return;
-                }
-
-                // 終了状態でなくなっていたら何もしない
-                if (!video.ended) {
-                    logEvent('終了状態でなくなっていたので中止');
-                    return;
-                }
-
-                // ZenzaWatch側が次の動画を読み込んでいたら何もしない
-                if ((video.currentSrc || '') !== beforeSrc) {
-                    logEvent('次の動画が読み込まれていたので中止');
-                    return;
-                }
 
                 await openNextRelated(false);
 
@@ -667,7 +818,7 @@
                 }, COOLDOWN_MS);
             }
 
-        }, NEXT_DELAY_MS);
+        }, 500);
     }
 
     /*
@@ -733,68 +884,180 @@
 
     /*
      * =====================================================
-     * ON/OFFボタン
+     * ON/OFFの切り替えと右クリックメニュー
      * =====================================================
+     *
+     * ON/OFFはZenzaWatchの右クリックメニューから切り替える。
+     * メニューへの項目追加は、ZenzaWatch公式のアドオン通知
+     * （videoContextMenu.addonMenuReady.list）を使い、
+     * 受け取り損ねた場合に備えて画面走査でも補う。
      */
 
-    function updateButtonText(button) {
+    let panelVisible = false;
 
-        button.textContent =
+    function setEnabled(value) {
+
+        enabled = value;
+
+        localStorage.setItem(
+            STORAGE_KEY,
+            enabled ? 'on' : 'off'
+        );
+
+        logEvent(
             enabled
-                ? '関連オート：ON'
-                : '関連オート：OFF';
+                ? '関連オートをONにしました'
+                : '関連オートをOFFにしました'
+        );
+
+        refreshMenuItems();
     }
 
-    function createButton() {
+    function toggleEnabled() {
+        setEnabled(!enabled);
+    }
 
-        if (!document.body) return;
+    function setPanelVisible(value) {
 
-        if (
-            document.getElementById(
-                'zenza-related-autoplay-toggle'
-            )
-        ) {
-            return;
+        panelVisible = value;
+
+        if (value && !panel) createPanel();
+
+        if (panel) {
+            panel.style.display = value ? '' : 'none';
         }
 
-        const button =
-            document.createElement('button');
+        refreshMenuItems();
+    }
 
-        button.id =
-            'zenza-related-autoplay-toggle';
+    const MENU_ITEM_CLASS = 'zenza-related-autoplay-item';
 
-        button.type = 'button';
+    const MENU_PANEL_ITEM_CLASS =
+        'zenza-related-autoplay-panel-item';
 
-        button.style.cssText = [
-            'position: fixed',
-            'top: 12px',
-            'right: 12px',
-            'z-index: 2147483647',
-            'padding: 6px 10px',
-            'border: 1px solid rgba(255,255,255,0.35)',
-            'border-radius: 999px',
-            'background: rgba(20, 20, 28, 0.82)',
-            'color: #fff',
-            'font-size: 12px',
-            'line-height: 1.2',
-            'cursor: pointer'
-        ].join(';');
+    function menuLabel() {
+        return enabled ? '関連オート：ON' : '関連オート：OFF';
+    }
 
-        updateButtonText(button);
+    function panelMenuLabel() {
 
-        button.addEventListener('click', () => {
+        return panelVisible
+            ? '診断パネルを隠す'
+            : '診断パネルを表示';
+    }
 
-            enabled = !enabled;
+    function ensureMenuItems(ul) {
 
-            localStorage.setItem(
-                STORAGE_KEY,
-                enabled ? 'on' : 'off'
+        if (!ul) return;
+
+        if (!ul.querySelector('.' + MENU_ITEM_CLASS)) {
+
+            const item = document.createElement('li');
+
+            item.className = 'command ' + MENU_ITEM_CLASS;
+
+            item.textContent = menuLabel();
+
+            item.addEventListener('mousedown', (e) => {
+
+                e.preventDefault();
+                e.stopPropagation();
+
+                toggleEnabled();
+
+                item.textContent = menuLabel();
+            });
+
+            ul.appendChild(item);
+        }
+
+        if (!ul.querySelector('.' + MENU_PANEL_ITEM_CLASS)) {
+
+            const item = document.createElement('li');
+
+            item.className = 'command ' + MENU_PANEL_ITEM_CLASS;
+
+            item.textContent = panelMenuLabel();
+
+            item.addEventListener('mousedown', (e) => {
+
+                e.preventDefault();
+                e.stopPropagation();
+
+                setPanelVisible(!panelVisible);
+
+                item.textContent = panelMenuLabel();
+            });
+
+            ul.appendChild(item);
+        }
+
+        refreshMenuItems();
+    }
+
+    function refreshMenuItems() {
+
+        for (const el of findAllDeep('.' + MENU_ITEM_CLASS)) {
+            el.textContent = menuLabel();
+        }
+
+        for (const el of findAllDeep('.' + MENU_PANEL_ITEM_CLASS)) {
+            el.textContent = panelMenuLabel();
+        }
+    }
+
+    function findMenuList() {
+
+        for (const menu of findAllDeep('.zenzaPlayerContextMenu')) {
+
+            const ul = menu.querySelector('.listInner ul');
+
+            if (ul) return ul;
+        }
+
+        return null;
+    }
+
+    let menuSubscribed = false;
+
+    function subscribeMenu() {
+
+        if (menuSubscribed) return true;
+
+        const emitter =
+            window.ZenzaWatch && window.ZenzaWatch.emitter;
+
+        if (!emitter || typeof emitter.on !== 'function') {
+            return false;
+        }
+
+        try {
+
+            emitter.on(
+                'videoContextMenu.addonMenuReady.list',
+                (container) => {
+
+                    const el =
+                        (container && container[0]) || container;
+
+                    if (el) ensureMenuItems(el);
+                }
             );
 
-            updateButtonText(button);
-        });
+            menuSubscribed = true;
 
-        document.body.appendChild(button);
+        } catch (e) {}
+
+        return menuSubscribed;
+    }
+
+    function maintainMenu() {
+
+        subscribeMenu();
+
+        const ul = findMenuList();
+
+        if (ul) ensureMenuItems(ul);
     }
 
     /*
@@ -841,7 +1104,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.4.1';
+        title.textContent = '関連オート診断 v1.6.0';
 
         const close =
             document.createElement('button');
@@ -852,8 +1115,7 @@
             'float: right; margin-left: 12px; cursor: pointer;';
 
         close.addEventListener('click', () => {
-            panel.remove();
-            panel = null;
+            setPanelVisible(false);
         });
 
         title.appendChild(close);
@@ -881,6 +1143,9 @@
         panel.appendChild(panelBody);
         panel.appendChild(manual);
 
+        // 診断パネルは既定では非表示
+        panel.style.display = panelVisible ? '' : 'none';
+
         document.body.appendChild(panel);
 
         renderPanel();
@@ -895,14 +1160,23 @@
 
         const currentId = currentWatchId();
 
+        if (currentId) syncChain(currentId);
+
+        // 「次」はチェーンの先頭が最優先（ループ防止）
         let nextId = '-';
 
-        if (candidates.length) {
+        if (chain.queue.length) {
+
+            nextId = chain.queue[0];
+
+        } else if (candidates.length) {
 
             const next =
                 candidates.find(
-                    (c) => c.id !== currentId
-                ) || candidates[1];
+                    (c) =>
+                        c.id !== currentId &&
+                        !chain.played.includes(c.id)
+                );
 
             if (next) nextId = next.id;
         }
@@ -920,7 +1194,9 @@
 
                     const apiNext =
                         apiCache.ids.find(
-                            (id) => id !== currentId
+                            (id) =>
+                                id !== currentId &&
+                                !chain.played.includes(id)
                         );
 
                     if (apiNext) nextId = apiNext;
@@ -949,17 +1225,19 @@
 
     setInterval(renderPanel, 2000);
 
+    setInterval(maintainMenu, 2000);
+
     initWatchUrlRecorder();
 
     if (document.body) {
-        createButton();
         createPanel();
+        maintainMenu();
     } else {
         document.addEventListener(
             'DOMContentLoaded',
             () => {
-                createButton();
                 createPanel();
+                maintainMenu();
             }
         );
     }
