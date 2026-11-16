@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.9.0
+// @version      1.9.1
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。ON/OFFはZenzaWatchの右クリックメニューから。診断パネル付き（既定では非表示）。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -766,15 +766,30 @@
         if (!candidates.length) return;
 
         /*
-         * ZenzaWatchの動画はShadow DOMの中にある。
-         * 標準プレイヤーなど別の動画と取り違えないよう、
-         * Shadow DOM内のものを優先する。
+         * 対象はZenzaWatchの動画を最優先にする。
+         * ZenzaWatchの動画が監視できているのに候補に
+         * ないときは、別の動画を勝手に再生しない。
          */
-        const shadowed =
-            candidates.filter((v) => isInShadowRoot(v));
+        let pool =
+            candidates.filter((v) => isZenzaVideo(v));
 
-        const target =
-            (shadowed.length ? shadowed : candidates)[0];
+        if (!pool.length) {
+
+            const zenzaHooked =
+                [...hookedVideos].some(
+                    (v) => isZenzaVideo(v)
+                );
+
+            if (zenzaHooked) return;
+
+            const shadowed =
+                candidates.filter((v) => isInShadowRoot(v));
+
+            pool =
+                shadowed.length ? shadowed : candidates;
+        }
+
+        const target = pool[0];
 
         kickLastTry = Date.now();
 
@@ -796,18 +811,40 @@
      * 標準プレイヤー側の動画を止める。
      * （ZenzaWatchを閉じれば、標準プレイヤーは普通に使える）
      *
-     * 見分け方：ZenzaWatchの動画はShadow DOMの中、
-     * 標準プレイヤーの動画は通常のDOMの中にある。
+     * 見分け方：ZenzaWatchの動画には
+     * class="zenzaWatchVideoElement" が付いていて、
+     * #ZenzaWatchVideoPlayerContainer の中にある
+     * （ZenzaWatch自身もこのクラスで自分の動画を探す。
+     * Shadow DOMの中ではないので注意）
      */
 
     // ZenzaWatch側の動画かどうか
     function isZenzaVideo(video) {
-        return isInShadowRoot(video);
+
+        if (
+            video.classList &&
+            video.classList.contains('zenzaWatchVideoElement')
+        ) {
+            return true;
+        }
+
+        try {
+            return !!(
+                video.closest &&
+                video.closest(
+                    '#ZenzaWatchVideoPlayerContainer'
+                )
+            );
+        } catch (e) {
+            return false;
+        }
     }
 
     // 標準プレイヤー側の動画かどうか
     // （通常DOMにあり、iframe内のものは対象外）
     function isStandardVideo(video) {
+
+        if (isZenzaVideo(video)) return false;
 
         if (isInShadowRoot(video)) return false;
 
@@ -825,7 +862,6 @@
 
             if (
                 video.isConnected &&
-                video.currentSrc &&
                 isZenzaVideo(video)
             ) {
                 return true;
@@ -1349,7 +1385,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.9.0';
+        title.textContent = '関連オート診断 v1.9.1';
 
         const close =
             document.createElement('button');
