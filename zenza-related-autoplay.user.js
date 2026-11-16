@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.8.0
+// @version      1.9.0
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。ON/OFFはZenzaWatchの右クリックメニューから。診断パネル付き（既定では非表示）。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -27,6 +27,8 @@
      *   リストが尽きたら今の動画の関連リストから補充する
      * ・自分が遷移させた動画は、ZenzaWatchの自動再生が
      *   OFFでも再生を開始する（手動で開いた動画は対象外）
+     * ・ZenzaWatch表示中は、裏で再生される標準プレイヤーを
+     *   止める（ZenzaWatchを閉じれば標準側は普通に使える）
      * ・ZenzaWatch自体の「連続再生」がONのときは、ZenzaWatchが
      *   次の動画へ進むかしばらく様子を見て、進まなかった場合に
      *   関連動画へ進む
@@ -784,6 +786,78 @@
     }
 
     /*
+     * =====================================================
+     * 標準プレイヤーの抑制
+     * =====================================================
+     *
+     * 実際のページでは、ZenzaWatchの裏でニコニコ標準
+     * プレイヤーも同じ動画を自動再生してしまう。
+     * ZenzaWatchのプレイヤーが表示されている間は、
+     * 標準プレイヤー側の動画を止める。
+     * （ZenzaWatchを閉じれば、標準プレイヤーは普通に使える）
+     *
+     * 見分け方：ZenzaWatchの動画はShadow DOMの中、
+     * 標準プレイヤーの動画は通常のDOMの中にある。
+     */
+
+    // ZenzaWatch側の動画かどうか
+    function isZenzaVideo(video) {
+        return isInShadowRoot(video);
+    }
+
+    // 標準プレイヤー側の動画かどうか
+    // （通常DOMにあり、iframe内のものは対象外）
+    function isStandardVideo(video) {
+
+        if (isInShadowRoot(video)) return false;
+
+        try {
+            return video.getRootNode() === document;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // ZenzaWatchのプレイヤーが生きているか
+    function zenzaPresent() {
+
+        for (const video of hookedVideos) {
+
+            if (
+                video.isConnected &&
+                video.currentSrc &&
+                isZenzaVideo(video)
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    function suppressStandardPlayer() {
+
+        if (!enabled) return;
+
+        if (!zenzaPresent()) return;
+
+        for (const video of hookedVideos) {
+
+            if (!isStandardVideo(video)) continue;
+
+            if (
+                !video.paused &&
+                !video.ended &&
+                video.currentSrc
+            ) {
+                video.pause();
+
+                logEvent('標準プレイヤーの再生を止めました');
+            }
+        }
+    }
+
+    /*
      * 次の関連動画を開く。
      * まずチェーンで「次」を決め、画面（DOM）にその動画の
      * リンクがあればクリックし（ZenzaWatch内で遷移）、
@@ -993,6 +1067,23 @@
                 el.addEventListener('ended', () => {
                     onVideoEnded(el);
                 });
+
+                // 標準プレイヤーが再生を始めたら即座に止める
+                // （1秒ごとの見回りの保険と併用）
+                el.addEventListener('play', () => {
+
+                    if (
+                        enabled &&
+                        isStandardVideo(el) &&
+                        zenzaPresent()
+                    ) {
+                        el.pause();
+
+                        logEvent(
+                            '標準プレイヤーの再生を止めました'
+                        );
+                    }
+                });
             }
         }
 
@@ -1010,6 +1101,8 @@
         hookVideos();
 
         tryAutoplayKick();
+
+        suppressStandardPlayer();
 
         if (!enabled || busy) return;
 
@@ -1256,7 +1349,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.8.0';
+        title.textContent = '関連オート診断 v1.9.0';
 
         const close =
             document.createElement('button');
