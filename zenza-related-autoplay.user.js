@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.9.2
+// @version      1.9.3
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。ON/OFFはZenzaWatchの右クリックメニューから。診断パネル付き（既定では非表示）。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -862,6 +862,74 @@
         }
     }
 
+    // 診断用：動画要素の素性を短い文字列にする
+    function describeVideo(video) {
+
+        const list = [...hookedVideos];
+
+        const idx = list.indexOf(video);
+
+        let rootKind = 'iframe?';
+
+        let hostInfo = '';
+
+        try {
+
+            const root = video.getRootNode();
+
+            if (root === document) {
+                rootKind = 'doc';
+            } else if (root instanceof ShadowRoot) {
+                rootKind = 'shadow';
+
+                const h = root.host;
+
+                if (h) {
+                    hostInfo =
+                        ' host=' + h.tagName +
+                        (h.id ? '#' + h.id : '') +
+                        (h.className &&
+                        typeof h.className === 'string'
+                            ? '.' +
+                              h.className
+                                  .split(/\s+/)
+                                  .slice(0, 2)
+                                  .join('.')
+                            : '');
+                }
+            }
+
+        } catch (e) {}
+
+        const verdict = isZenzaVideo(video)
+            ? 'ZW'
+            : isStandardVideo(video)
+                ? '標準'
+                : '他';
+
+        const cls =
+            (video.className &&
+            typeof video.className === 'string'
+                ? video.className
+                : '') || '-';
+
+        const t = Number.isFinite(video.currentTime)
+            ? Math.floor(video.currentTime)
+            : '?';
+
+        const d = Number.isFinite(video.duration)
+            ? Math.floor(video.duration)
+            : '?';
+
+        return (
+            'v' + idx + '[' + verdict + ']' +
+            ' class=' + cls +
+            ' root=' + rootKind + hostInfo +
+            ' ' + (video.paused ? '停止' : '再生中') +
+            ' ' + t + '/' + d + 's'
+        );
+    }
+
     // ZenzaWatchのプレイヤーが生きているか
     function zenzaPresent() {
 
@@ -895,7 +963,10 @@
             ) {
                 video.pause();
 
-                logEvent('標準プレイヤーの再生を止めました');
+                logEvent(
+                    '標準プレイヤーの再生を止めました（' +
+                    describeVideo(video) + '）'
+                );
             }
         }
     }
@@ -1123,7 +1194,8 @@
                         el.pause();
 
                         logEvent(
-                            '標準プレイヤーの再生を止めました'
+                            '標準プレイヤーの再生を止めました（' +
+                            describeVideo(el) + '）'
                         );
                     }
                 });
@@ -1392,7 +1464,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.9.2';
+        title.textContent = '関連オート診断 v1.9.3';
 
         const close =
             document.createElement('button');
@@ -1497,6 +1569,12 @@
             }
         }
 
+        let videoLines = '';
+
+        for (const video of hookedVideos) {
+            videoLines += '\n' + describeVideo(video);
+        }
+
         panelBody.textContent =
             '状態：' + (enabled ? 'ON' : 'OFF') +
             ' / video監視：' + hookedVideos.size + '件' +
@@ -1506,7 +1584,8 @@
             ' / iframe：' + iframeCount + '個' +
             ' / API候補：' + apiCount + '\n' +
             '履歴ID：' + (lastSeenWatch ? lastSeenWatch.id : '-') + '\n' +
-            '最終イベント：' + lastEvent;
+            '最終イベント：' + lastEvent +
+            videoLines;
 
         panelBody.style.whiteSpace = 'pre-line';
     }
