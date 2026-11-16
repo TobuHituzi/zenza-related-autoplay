@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.3.0
+// @version      1.4.0
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。右上のボタンでON/OFF、左下に診断パネル付き。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -30,6 +30,9 @@
      * ・関連リストが画面（DOM）から取れないときは、
      *   ZenzaWatch自身が使っている関連動画API（Recommend API）
      *   から次の動画を取得して開く
+     * ・/my のようにURLに動画IDが含まれないページで
+     *   ZenzaWatchを開いた場合も、関連リスト先頭のリンク
+     *   （＝今の動画自身）から動画IDを判別して動作する
      */
 
     const STORAGE_KEY = 'zenza-related-autoplay';
@@ -174,14 +177,32 @@
      * =====================================================
      */
 
-    function currentWatchId() {
+    // リンクのhrefから動画IDを取り出す
+    function extractWatchId(href) {
 
         const match =
-            location.pathname.match(
+            String(href || '').match(
                 /\/watch\/((?:sm|nm|so)?\d+)/
             );
 
         return match ? match[1] : null;
+    }
+
+    function currentWatchId() {
+
+        // 通常はURLの /watch/○○ の部分
+        const fromUrl = extractWatchId(location.pathname);
+
+        if (fromUrl) return fromUrl;
+
+        /*
+         * /my のようにURLが変わらないままZenzaWatchが
+         * 開くページでは、関連リストの先頭
+         * （＝今の動画自身）のリンクから判別する
+         */
+        const { listIds } = scanRelated();
+
+        return listIds.length ? listIds[0] : null;
     }
 
     /*
@@ -210,19 +231,55 @@
 
         let iframeCount = 0;
 
+        let listIds = [];
+
         for (const container of containers) {
 
             iframeCount += countIframesIn(container);
+
+            if (!listIds.length) {
+                listIds = collectListIds(container);
+            }
 
             const candidates =
                 collectOpenLinks(container);
 
             if (candidates.length) {
-                return { containers, iframeCount, candidates };
+                return { containers, iframeCount, candidates, listIds };
             }
         }
 
-        return { containers, iframeCount, candidates: [] };
+        return { containers, iframeCount, candidates: [], listIds };
+    }
+
+    /*
+     * コンテナ内の全リンクから動画IDを順番に集める。
+     * 関連リストの先頭は今の動画自身なので、
+     * URLから今の動画が分からないときの判別に使う。
+     * （クリック用ではないので、通常のリンクも対象にする）
+     */
+    function collectListIds(container) {
+
+        const ids = [];
+
+        const seen = new Set();
+
+        for (const el of walkAll(container)) {
+
+            if (el.tagName !== 'A') continue;
+
+            const id =
+                el.dataset && el.dataset.param
+                    ? el.dataset.param
+                    : extractWatchId(el.getAttribute('href'));
+
+            if (id && !seen.has(id)) {
+                seen.add(id);
+                ids.push(id);
+            }
+        }
+
+        return ids;
     }
 
     function pickNextRelated() {
@@ -695,7 +752,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.3.0';
+        title.textContent = '関連オート診断 v1.4.0';
 
         const close =
             document.createElement('button');
