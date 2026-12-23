@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.11.0
+// @version      1.12.0
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。ON/OFFはZenzaWatchの右クリックメニューから。診断パネル付き（既定では非表示）。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -52,6 +52,13 @@
      * ・関連オートがONの間は提供画面を表示しない
      *   （連続再生中は表示しない、と同じ扱い。OFFに戻すと
      *   元の設定に戻る）
+     * ・関連リストが取れない／古いままのとき、URLの最初の
+     *   動画へ判定が戻ってキューを捨て、同じ動画を開き直す
+     *   ループにならないよう、再生済みの古いIDは今の動画と
+     *   みなさない（2026-12-24ループ報告で修正）
+     * ・関連オートがONの間はリピート再生も止める
+     *   （endedが来ず同じ動画がループするのを防ぐ。
+     *   OFFに戻すと元の設定に戻る）
      * ・/my のようにURLに動画IDが含まれないページで
      *   ZenzaWatchを開いた場合も、関連リスト先頭のリンク
      *   （＝今の動画自身）から動画IDを判別して動作する
@@ -221,7 +228,7 @@
         return match ? match[1] : null;
     }
 
-    function currentWatchId() {
+    function rawCurrentWatchId() {
 
         /*
          * ZenzaWatchで別の動画へ移ってもURLは元のままの
@@ -255,6 +262,41 @@
 
         // 最後の保険：関連リストの先頭（＝今の動画自身）
         return listIds.length ? listIds[0] : null;
+    }
+
+    /*
+     * 今の動画ID（古い判定の補正つき）。
+     *
+     * 関連リストが取れない／古いまま残っていると、判定が
+     * URLの最初の動画など「前に再生した動画」へ戻ることが
+     * ある。そのまま信じるとチェーンが作り直されてキューが
+     * 消え、終了のたびに同じ次の動画を開き直すループになる
+     * （2026-12-24実ページで再現）。
+     * 再生済みで最後ではないIDが返ってきたら古い判定とみなし、
+     * 最後に再生した動画を今の動画として扱う。
+     */
+    function currentWatchId() {
+
+        const detected = rawCurrentWatchId();
+
+        try {
+
+            if (detected && chain.played.length) {
+
+                const last =
+                    chain.played[chain.played.length - 1];
+
+                if (
+                    detected !== last &&
+                    chain.played.includes(detected)
+                ) {
+                    return last;
+                }
+            }
+
+        } catch (e) {}
+
+        return detected;
     }
 
     /*
@@ -673,14 +715,12 @@
 
             saveChain();
 
-        } else if (
-            !chain.played.includes(currentId) ||
-            chain.played[chain.played.length - 1] !== currentId
-        ) {
+        } else if (!chain.played.includes(currentId)) {
 
-            // 流れと関係ない動画、または前に再生した動画へ
-            // 手動で戻った場合は作り直す（古いキューで
-            // 関連タブの並びと違う次へ進まないように）
+            // 流れと関係ない動画へ手動で移った場合は作り直す。
+            // 再生済みの動画IDでは作り直さない：関連リストが
+            // 取れないときに判定が最初の動画へ戻ることがあり、
+            // そのたびにキューを捨てると同じ動画のループになる
             chain = { played: [currentId], queue: [], origin: null, source: '-' };
 
             saveChain();
@@ -1325,6 +1365,9 @@
         return openTarget(prevId, beforeId, '手動で前の動画 ');
     }
 
+    // 連続して開けなかった回数（開けない動画のスキップ用）
+    let failedOpens = 0;
+
     function openTarget(nextId, beforeId, prefix) {
 
         // 連続再生と同じ開き方を最優先にする
@@ -1337,25 +1380,52 @@
             );
 
             // 本当に移れたかを少し待って確認する
-            // （URLが変わらないページでは履歴IDで見る）
+            // （補正なしの判定で見る。補正ありだと開けなかった
+            // 場合でも遷移先が今の動画に見えてしまうため）
             setTimeout(() => {
 
-                // 関連リストの先頭が遷移先になっていれば成功
-                // （URLが変わらないページでは履歴IDが元へ戻る）
                 const { listIds } = scanRelated();
 
-                if (
-                    listIds[0] !== nextId &&
-                    currentWatchId() === beforeId &&
-                    (!lastSeenWatch ||
-                        lastSeenWatch.id !== nextId)
-                ) {
-                    logEvent(
-                        nextId +
-                        ' を開きましたが動画が切り替わりませんでした'
-                    );
+                const moved =
+                    listIds[0] === nextId ||
+                    rawCurrentWatchId() === nextId ||
+                    (lastSeenWatch &&
+                        lastSeenWatch.id === nextId);
+
+                if (moved) {
+                    failedOpens = 0;
+                    return;
                 }
-            }, 6000);
+
+                logEvent(
+                    nextId +
+                    ' を開きましたが動画が切り替わりませんでした'
+                );
+
+                /*
+                 * 開けない動画（削除・非公開など）で止まらないよう、
+                 * 今の動画が終了したままなら次の候補へ進む。
+                 * 連続失敗が続く場合は止める（無限に開き続けない）。
+                 */
+                const zenzaVideo =
+                    [...hookedVideos].find(
+                        (v) => v.isConnected && isZenzaVideo(v)
+                    );
+
+                if (
+                    (!zenzaVideo || zenzaVideo.ended) &&
+                    failedOpens < 5
+                ) {
+                    failedOpens++;
+
+                    logEvent(
+                        '開けなかったので次の候補へ進みます（' +
+                        failedOpens + '回目）'
+                    );
+
+                    openNextRelated(false).catch(() => {});
+                }
+            }, 8000);
 
             return true;
         }
@@ -1490,6 +1560,9 @@
 
     function onVideoEnded(video) {
 
+        // 標準プレイヤー側の終了では進めない
+        if (zenzaPresent() && !isZenzaVideo(video)) return;
+
         if (!enabled) {
             logEvent('終了を検知しましたがOFFなので何もしません');
             return;
@@ -1505,9 +1578,10 @@
         const beforeSrc = video.currentSrc || '';
 
         // ZenzaWatch側が次の動画へ進んだかどうか
+        // !ended だけでは進んだとみなさない（リピートで
+        // 同じ動画が再開した場合も !ended になるため）
         const advancedByZenza = () =>
             currentWatchId() !== beforeId ||
-            !video.ended ||
             (video.currentSrc || '') !== beforeSrc;
 
         /*
@@ -1619,6 +1693,8 @@
         if (!enabled || busy) return;
 
         for (const video of hookedVideos) {
+
+            if (zenzaPresent() && !isZenzaVideo(video)) continue;
 
             if (!video.ended) continue;
 
@@ -1753,6 +1829,91 @@
         }
     }
 
+    /*
+     * リピート再生の抑制。
+     * リピート（config.props.loop）がONだと video.loop で
+     * ended 自体が来ず、同じ動画がずっとループして関連へ
+     * 進まない。関連オートがONの間だけOFFにし、OFFに
+     * 戻したら元の設定へ戻す（提供画面と同じ扱い）。
+     */
+    const LOOP_ORIGINAL_KEY =
+        'zenza-related-autoplay:loopOriginal';
+
+    let loopSuppressed = false;
+
+    let loopSettled = false;
+
+    function applyLoopSuppression() {
+
+        if (loopSettled) return true;
+
+        const props = zenzaConfigProps();
+
+        if (!props) return false;
+
+        try {
+
+            if (enabled) {
+
+                if (!loopSuppressed) {
+
+                    if (
+                        localStorage.getItem(
+                            LOOP_ORIGINAL_KEY
+                        ) === null
+                    ) {
+                        localStorage.setItem(
+                            LOOP_ORIGINAL_KEY,
+                            props['loop'] ? 'on' : 'off'
+                        );
+                    }
+
+                    loopSuppressed = true;
+                }
+
+                if (props['loop']) {
+                    props['loop'] = false;
+                    logEvent('リピート再生を止めました（関連オート中）');
+                }
+
+                // 念のため動画要素側も直接止める
+                for (const video of hookedVideos) {
+                    if (isZenzaVideo(video) && video.loop) {
+                        video.loop = false;
+                    }
+                }
+
+                loopSettled = true;
+
+            } else if (
+                loopSuppressed ||
+                localStorage.getItem(LOOP_ORIGINAL_KEY) !== null
+            ) {
+
+                loopSuppressed = false;
+
+                const original =
+                    localStorage.getItem(LOOP_ORIGINAL_KEY);
+
+                localStorage.removeItem(LOOP_ORIGINAL_KEY);
+
+                if (original === 'on') {
+                    props['loop'] = true;
+                    logEvent('リピート再生の設定を元に戻しました');
+                }
+
+                loopSettled = true;
+            } else {
+                loopSettled = true;
+            }
+
+            return true;
+
+        } catch (e) {
+            return false;
+        }
+    }
+
     function setEnabled(value) {
 
         enabled = value;
@@ -1771,6 +1932,10 @@
         creditSettled = false;
 
         applyCreditSuppression();
+
+        loopSettled = false;
+
+        applyLoopSuppression();
 
         refreshNavButtons();
 
@@ -1968,7 +2133,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.11.0';
+        title.textContent = '関連オート診断 v1.12.0';
 
         const close =
             document.createElement('button');
@@ -2093,7 +2258,9 @@
                 ? '（' + chain.origin + 'の関連）'
                 : '') +
             ' / 提供画面：' +
-            (creditSuppressed ? '抑制中' : '通常') + '\n' +
+            (creditSuppressed ? '抑制中' : '通常') +
+            ' / リピート：' +
+            (loopSuppressed ? '抑制中' : '通常') + '\n' +
             '履歴ID：' + (lastSeenWatch ? lastSeenWatch.id : '-') + '\n' +
             '最終イベント：' + lastEvent +
             videoLines;
@@ -2107,11 +2274,15 @@
 
     setInterval(applyCreditSuppression, 2000);
 
+    setInterval(applyLoopSuppression, 2000);
+
     setInterval(refreshNavButtons, 2000);
 
     refreshNavButtons();
 
     applyCreditSuppression();
+
+    applyLoopSuppression();
 
     initWatchUrlRecorder();
 
