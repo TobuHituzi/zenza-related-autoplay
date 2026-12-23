@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch 関連動画オートプレイ
 // @namespace    https://www.nicovideo.jp/
-// @version      1.10.0
+// @version      1.11.0
 // @description  ZenzaWatchで動画が終わったら、公式プレイヤーの自動再生と同じように関連動画の先頭を自動で再生します。ON/OFFはZenzaWatchの右クリックメニューから。診断パネル付き（既定では非表示）。
 // @author       yama
 // @match        https://www.nicovideo.jp/*
@@ -22,9 +22,11 @@
      *
      * ・動画の再生が終わったら、関連動画リストの先頭
      *   （今の動画以外で一番上）を開く
-     * ・関連リストは順番どおりに再生していき、再生済みの
-     *   動画は二度と選ばない（行ったり来たりのループ防止）。
-     *   リストが尽きたら今の動画の関連リストから補充する
+     * ・最初の動画の関連リストをキューとして順番どおりに
+     *   全部再生していき、再生済みの動画は二度と選ばない
+     *   （行ったり来たりのループ防止）。キューが尽きたら
+     *   最後に再生した動画の関連リストから補充し、それも
+     *   全部再生済みなら履歴をさかのぼって補充する
      * ・自分が遷移させた動画は、ZenzaWatchの自動再生が
      *   OFFでも再生を開始する（手動で開いた動画は対象外）
      * ・ZenzaWatch表示中は、裏で再生される標準プレイヤーを
@@ -581,6 +583,9 @@
 
     let chainCurrentId = null;
 
+    // ページ読み込み直後の最初の同期かどうか
+    let chainFirstSync = true;
+
     function loadChain() {
 
         try {
@@ -600,7 +605,7 @@
 
         } catch (e) {}
 
-        return { played: [], queue: [] };
+        return { played: [], queue: [], origin: null, source: '-' };
     }
 
     function saveChain() {
@@ -623,6 +628,39 @@
 
         chainCurrentId = currentId;
 
+        if (chainFirstSync) {
+
+            chainFirstSync = false;
+
+            /*
+             * 読み込み直後は、保存されていたチェーンの
+             * 続きとして扱う（再読み込みで最初の動画へ
+             * 戻っても、残りのキューを捨てない）。
+             * 今の動画がキューの中なら再生済みへ移す。
+             */
+            if (
+                chain.queue.includes(currentId) ||
+                chain.played.includes(currentId)
+            ) {
+
+                if (chain.queue.includes(currentId)) {
+
+                    chain.queue =
+                        chain.queue.filter(
+                            (id) => id !== currentId
+                        );
+
+                    if (!chain.played.includes(currentId)) {
+                        chain.played.push(currentId);
+                    }
+
+                    saveChain();
+                }
+
+                return;
+            }
+        }
+
         if (chain.queue.includes(currentId)) {
 
             // キューの動画が（手動でも）再生された
@@ -643,23 +681,125 @@
             // 流れと関係ない動画、または前に再生した動画へ
             // 手動で戻った場合は作り直す（古いキューで
             // 関連タブの並びと違う次へ進まないように）
-            chain = { played: [currentId], queue: [] };
+            chain = { played: [currentId], queue: [], origin: null, source: '-' };
 
             saveChain();
         }
     }
 
     // キューを補充した参照元（診断パネル表示用）
-    let queueSource = '-';
+    let queueSource = chain.source || '-';
+
+    // キューから再生済み・今の動画・重複を取り除く
+    function pruneQueue(currentId) {
+
+        const seen = new Set();
+
+        chain.queue = chain.queue.filter((id) => {
+
+            if (
+                !id ||
+                id === currentId ||
+                chain.played.includes(id) ||
+                seen.has(id)
+            ) {
+                return false;
+            }
+
+            seen.add(id);
+
+            return true;
+        });
+    }
+
+    function setQueue(ids, originId, source, currentId) {
+
+        const seen = new Set();
+
+        chain.queue = ids.filter((id) => {
+
+            if (
+                !id ||
+                id === currentId ||
+                chain.played.includes(id) ||
+                seen.has(id)
+            ) {
+                return false;
+            }
+
+            seen.add(id);
+
+            return true;
+        });
+
+        if (chain.queue.length) {
+
+            chain.origin = originId;
+            chain.source = source;
+            queueSource = source;
+
+            logEvent(
+                originId + ' の関連リストからキューを補充しました（' +
+                chain.queue.length + '件・参照元：' + source + '）'
+            );
+        }
+
+        saveChain();
+
+        return chain.queue.length > 0;
+    }
 
     /*
-     * 次に再生する動画を決める。
-     * キューが空なら、まずZenzaWatch内の関連動画タブ
+     * キューが尽きたら補充する。
+     * まず今の動画（＝最後に再生した動画）の関連動画タブ
      * （右側パネル）の表示順どおりに補充し、画面から
      * 取れないときだけ関連動画APIで補充する
      * （再生済みと今の動画は除く）。
+     * 今の動画の関連が全部再生済みなら、再生履歴を
+     * さかのぼって未再生の関連を持つ動画から補充する。
      * APIの並びは関連タブの表示順と違うことがあるため、
      * 表示されているリストを正とする。
+     */
+    async function refillQueue(currentId) {
+
+        const { candidates } = scanRelated();
+
+        const domIds = candidates.map((c) => c.id);
+
+        if (
+            domIds.length &&
+            setQueue(domIds, currentId, '関連タブ', currentId)
+        ) {
+            return true;
+        }
+
+        // 今の動画 → 履歴をさかのぼる順にAPIで探す
+        const origins = [
+            currentId,
+            ...[...chain.played].reverse()
+                .filter((id) => id !== currentId)
+        ];
+
+        for (const originId of origins) {
+
+            const ids =
+                await apiRelatedIds(originId).catch(() => null);
+
+            if (
+                ids &&
+                setQueue(ids, originId, 'API', currentId)
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /*
+     * 次に再生する動画を決める。
+     * 最初の動画の関連リストをキューとして全部流し、
+     * 尽きたら最後の動画の関連リストへ移る。
      */
     async function resolveNextTarget(currentId) {
 
@@ -670,44 +810,11 @@
             saveChain();
         }
 
+        pruneQueue(currentId);
+
         if (!chain.queue.length) {
-
-            const { candidates } = scanRelated();
-
-            const domIds = candidates
-                .map((c) => c.id)
-                .filter(
-                    (id) =>
-                        id !== currentId &&
-                        !chain.played.includes(id)
-                );
-
-            if (domIds.length) {
-
-                chain.queue = domIds;
-                queueSource = '関連タブ';
-                saveChain();
-
-            } else {
-
-                const ids =
-                    await apiRelatedIds(currentId).catch(() => null);
-
-                if (ids) {
-
-                    chain.queue = ids.filter(
-                        (id) =>
-                            id !== currentId &&
-                            !chain.played.includes(id)
-                    );
-
-                    if (chain.queue.length) {
-                        queueSource = 'API';
-                    }
-
-                    saveChain();
-                }
-            }
+            await refillQueue(currentId);
+            pruneQueue(currentId);
         }
 
         return chain.queue.length ? chain.queue[0] : null;
@@ -1861,7 +1968,7 @@
         const title =
             document.createElement('div');
 
-        title.textContent = '関連オート診断 v1.10.0';
+        title.textContent = '関連オート診断 v1.11.0';
 
         const close =
             document.createElement('button');
@@ -1981,6 +2088,10 @@
             ' / iframe：' + iframeCount + '個' +
             ' / API候補：' + apiCount +
             ' / 参照元：' + queueSource +
+            ' / キュー残り：' + chain.queue.length + '件' +
+            (chain.origin
+                ? '（' + chain.origin + 'の関連）'
+                : '') +
             ' / 提供画面：' +
             (creditSuppressed ? '抑制中' : '通常') + '\n' +
             '履歴ID：' + (lastSeenWatch ? lastSeenWatch.id : '-') + '\n' +
